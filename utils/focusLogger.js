@@ -28,11 +28,64 @@ function getIstHour() {
   return new Date(Date.now() + istOffsetMs).getUTCHours();
 }
 
-async function logCompletedSprint({ userId, topic = 'Deep Focus', durationMinutes = 25, shareToFeed = true, io = null }) {
+// Increment real focused minutes continuously (called every 60s of active sprint, YPT-style)
+async function addLiveFocusMinutes({ userId, minutes = 1, io = null }) {
+  const safeMinutes = Math.min(180, Math.max(0, Math.floor(Number(minutes) || 0)));
+  if (safeMinutes <= 0) return null;
+
+  const user = await User.findById(userId);
+  if (!user || user.isBanned) return null;
+
+  const today = getTodayKey(0);
+  const yesterday = getTodayKey(-1);
+  const weekKey = getIsoWeekKey();
+
+  if (user.weeklyResetKey !== weekKey) {
+    user.weeklyFocusMinutes = 0;
+    user.weeklyResetKey = weekKey;
+  }
+  user.weeklyFocusMinutes = (user.weeklyFocusMinutes || 0) + safeMinutes;
+  user.totalFocusMinutes = (user.totalFocusMinutes || 0) + safeMinutes;
+
+  // Keep daily streak alive as soon as the student puts in their first real minute today
+  if (user.lastFocusDate === today) {
+    // already active today
+  } else if (user.lastFocusDate === yesterday) {
+    user.streakCount = (user.streakCount || 0) + 1;
+    user.lastFocusDate = today;
+  } else {
+    user.streakCount = 1;
+    user.lastFocusDate = today;
+  }
+  if ((user.streakCount || 0) > (user.longestStreak || 0)) {
+    user.longestStreak = user.streakCount;
+  }
+
+  await user.save();
+  if (io) {
+    io.emit('pulse_updated');
+  }
+
+  return {
+    weeklyFocusMinutes: user.weeklyFocusMinutes,
+    totalFocusMinutes: user.totalFocusMinutes,
+    streakCount: user.streakCount
+  };
+}
+
+async function logCompletedSprint({
+  userId,
+  topic = 'Deep Focus',
+  durationMinutes = 25,
+  alreadyLoggedMinutes = 0,
+  shareToFeed = true,
+  io = null
+}) {
   const user = await User.findById(userId);
   if (!user || user.isBanned) return null;
 
   const safeMinutes = Math.min(180, Math.max(1, Number(durationMinutes) || 25));
+  const unloggedMinutes = Math.max(0, safeMinutes - Math.max(0, Math.floor(Number(alreadyLoggedMinutes) || 0)));
   const safeTopic = typeof topic === 'string' && topic.trim() ? topic.trim().slice(0, 60) : 'Deep Focus';
 
   const today = getTodayKey(0);
@@ -44,8 +97,10 @@ async function logCompletedSprint({ userId, topic = 'Deep Focus', durationMinute
     user.weeklyFocusMinutes = 0;
     user.weeklyResetKey = weekKey;
   }
-  user.weeklyFocusMinutes = (user.weeklyFocusMinutes || 0) + safeMinutes;
-  user.totalFocusMinutes = (user.totalFocusMinutes || 0) + safeMinutes;
+  if (unloggedMinutes > 0) {
+    user.weeklyFocusMinutes = (user.weeklyFocusMinutes || 0) + unloggedMinutes;
+    user.totalFocusMinutes = (user.totalFocusMinutes || 0) + unloggedMinutes;
+  }
 
   // Update daily streak
   let streakExtended = false;
@@ -159,5 +214,6 @@ module.exports = {
   getTodayKey,
   getIsoWeekKey,
   getIstHour,
+  addLiveFocusMinutes,
   logCompletedSprint
 };

@@ -17,7 +17,7 @@ const {
   isUserMuted
 } = require('./utils/moderation');
 const { isAiModerationEnabled } = require('./utils/aiModeration');
-const { logCompletedSprint } = require('./utils/focusLogger');
+const { addLiveFocusMinutes, logCompletedSprint } = require('./utils/focusLogger');
 
 const app = express();
 const server = http.createServer(app);
@@ -224,10 +224,69 @@ const ensureRoom = (roomName) => {
       timerRunning: false,
       endTime: null,
       intervalId: null,
-      members: new Map()
+      members: new Map(),
+      focusProgress: new Map() // username -> { userId, topic, unloggedMs, lastTickAt, loggedMinutesThisRun }
     };
   }
   return roomState[roomName];
+};
+
+const flushRoomFocusMinutes = (room, now = Date.now()) => {
+  if (!room || !room.focusProgress || mongoose.connection.readyState !== 1) return;
+
+  room.focusProgress.forEach((tracker, uname) => {
+    if (!tracker.lastTickAt) {
+      tracker.lastTickAt = now;
+      return;
+    }
+
+    const deltaMs = Math.max(0, now - tracker.lastTickAt);
+    tracker.lastTickAt = now;
+    tracker.unloggedMs += deltaMs;
+
+    const wholeMinutes = Math.floor(tracker.unloggedMs / 60000);
+    if (wholeMinutes >= 1) {
+      tracker.unloggedMs -= wholeMinutes * 60000;
+      tracker.loggedMinutesThisRun += wholeMinutes;
+
+      addLiveFocusMinutes({ userId: tracker.userId, minutes: wholeMinutes, io })
+        .then((stats) => {
+          if (!stats) return;
+          room.members.forEach((member, sid) => {
+            if (member.username === uname) {
+              io.to(sid).emit('focus_minute_logged', {
+                addedMinutes: wholeMinutes,
+                sessionMinutes: tracker.loggedMinutesThisRun,
+                weeklyFocusMinutes: stats.weeklyFocusMinutes,
+                totalFocusMinutes: stats.totalFocusMinutes,
+                streakCount: stats.streakCount
+              });
+            }
+          });
+        })
+        .catch((err) => console.error(`Live focus minute error for @${uname}:`, err.message));
+    }
+  });
+};
+
+const syncFocusTrackerForRoom = (roomName, username, userId, topic) => {
+  const room = roomState[roomName];
+  if (!room || roomName !== 'Global_Focus_Room') return;
+  const existing = room.focusProgress.get(username);
+  if (existing) {
+    existing.topic = topic || existing.topic;
+    if (room.timerRunning && !existing.lastTickAt) {
+      existing.lastTickAt = Date.now();
+    }
+  } else {
+    room.focusProgress.set(username, {
+      userId,
+      topic: topic || 'Deep Focus',
+      unloggedMs: 0,
+      lastTickAt: room.timerRunning ? Date.now() : null,
+      loggedMinutesThisRun: 0
+    });
+  }
 };
 
 const isDmRoom = (roomName) => typeof roomName === 'string' && roomName.startsWith('dm:');
@@ -308,6 +367,14 @@ const leaveRoomBySocket = (socket, roomName) => {
   if (!room) return;
 
   room.members.delete(socket.id);
+  // If user has no remaining tabs inside the Focus room, flush & stop their live focus tracker
+  if (roomName === 'Global_Focus_Room' && socket.user?.username) {
+    const stillHere = Array.from(room.members.values()).some((m) => m.username === socket.user.username);
+    if (!stillHere) {
+      flushRoomFocusMinutes(room, Date.now());
+      room.focusProgress.delete(socket.user.username);
+    }
+  }
   emitRoomPresence(roomName);
 
   if (room.members.size === 0) {
@@ -364,6 +431,7 @@ io.on('connection', (socket) => {
     socket.join(cleanRoom);
     socket.joinedRooms.add(cleanRoom);
     room.members.set(socket.id, { userId: socket.user.id, username, topic: cleanTopic });
+    syncFocusTrackerForRoom(cleanRoom, username, socket.user.id, cleanTopic);
 
     emitTimerState(cleanRoom);
     emitRoomPresence(cleanRoom);
@@ -397,18 +465,36 @@ io.on('connection', (socket) => {
     }
   });
 
-  // START TIMER (uses wall-clock endTime so Render stalls never cause drift, logs directly server-side)
+  // START TIMER (uses wall-clock endTime + live minute-by-minute leaderboard tracking)
   socket.on('start_timer', (roomName) => {
     const room = roomState[roomName];
     if (!room || room.timerRunning || !socket.joinedRooms.has(roomName)) return;
 
+    const startNow = Date.now();
     room.timerRunning = true;
-    room.endTime = Date.now() + room.timeLeft * 1000;
+    room.endTime = startNow + room.timeLeft * 1000;
+
+    // Start live focus trackers for every unique member currently inside the Focus room
+    if (roomName === 'Global_Focus_Room') {
+      room.members.forEach((member) => {
+        if (!member?.userId) return;
+        syncFocusTrackerForRoom(roomName, member.username, member.userId, member.topic);
+        const tracker = room.focusProgress.get(member.username);
+        if (tracker) tracker.lastTickAt = startNow;
+      });
+    }
+
     emitTimerState(roomName);
 
     room.intervalId = setInterval(() => {
-      const remaining = Math.max(0, Math.round((room.endTime - Date.now()) / 1000));
+      const now = Date.now();
+      const remaining = Math.max(0, Math.round((room.endTime - now) / 1000));
       room.timeLeft = remaining;
+
+      // Live minute-by-minute leaderboard credit while running
+      if (roomName === 'Global_Focus_Room') {
+        flushRoomFocusMinutes(room, now);
+      }
 
       if (remaining <= 0) {
         clearInterval(room.intervalId);
@@ -417,15 +503,27 @@ io.on('connection', (socket) => {
         room.timerRunning = false;
         room.timeLeft = DEFAULT_POMODORO_SECONDS;
 
-        // Snapshot unique members currently in the room and log sprints directly on the server
+        // Snapshot unique members currently in the room and award completion bonus + Pulse card
         const uniqueUsers = new Map();
         room.members.forEach((member, socketId) => {
           if (!member?.userId) return;
           if (!uniqueUsers.has(member.username)) {
-            uniqueUsers.set(member.username, { ...member, socketIds: [socketId] });
+            const tracker = room.focusProgress.get(member.username);
+            uniqueUsers.set(member.username, {
+              ...member,
+              loggedMinutesThisRun: tracker?.loggedMinutesThisRun || 0,
+              socketIds: [socketId]
+            });
           } else {
             uniqueUsers.get(member.username).socketIds.push(socketId);
           }
+        });
+
+        // Reset trackers cleanly for the next round
+        room.focusProgress.forEach((tracker) => {
+          tracker.lastTickAt = null;
+          tracker.unloggedMs = 0;
+          tracker.loggedMinutesThisRun = 0;
         });
 
         io.to(roomName).emit('timer_complete', {
@@ -440,6 +538,7 @@ io.on('connection', (socket) => {
               userId: entry.userId,
               topic: entry.topic || 'Deep Focus',
               durationMinutes: 25,
+              alreadyLoggedMinutes: entry.loggedMinutesThisRun,
               shareToFeed: true,
               io
             })
@@ -463,12 +562,20 @@ io.on('connection', (socket) => {
     const room = roomState[roomName];
     if (!room || !room.timerRunning || !socket.joinedRooms.has(roomName)) return;
 
+    const now = Date.now();
+    if (roomName === 'Global_Focus_Room') {
+      flushRoomFocusMinutes(room, now);
+      room.focusProgress.forEach((tracker) => {
+        tracker.lastTickAt = null;
+      });
+    }
+
     if (room.intervalId) {
       clearInterval(room.intervalId);
       room.intervalId = null;
     }
     if (room.endTime) {
-      room.timeLeft = Math.max(0, Math.round((room.endTime - Date.now()) / 1000));
+      room.timeLeft = Math.max(0, Math.round((room.endTime - now) / 1000));
       room.endTime = null;
     }
     room.timerRunning = false;
@@ -479,6 +586,15 @@ io.on('connection', (socket) => {
   socket.on('reset_timer', (roomName) => {
     const room = roomState[roomName];
     if (!room || !socket.joinedRooms.has(roomName)) return;
+
+    if (roomName === 'Global_Focus_Room') {
+      flushRoomFocusMinutes(room, Date.now());
+      room.focusProgress.forEach((tracker) => {
+        tracker.lastTickAt = null;
+        tracker.unloggedMs = 0;
+        tracker.loggedMinutesThisRun = 0;
+      });
+    }
 
     if (room.intervalId) {
       clearInterval(room.intervalId);
