@@ -12,7 +12,7 @@ const {
   isUserMuted
 } = require('../utils/moderation');
 
-const MAX_PDF_BYTES = 8 * 1024 * 1024; // 8 MB
+const MAX_PDF_BYTES = 4 * 1024 * 1024; // 4 MB
 
 const pdfUpload = multer({
   storage: multer.memoryStorage(),
@@ -33,7 +33,7 @@ const optionalPdfUpload = (req, res, next) => {
   return pdfUpload.single('pdf')(req, res, (err) => {
     if (!err) return next();
     if (err.code === 'LIMIT_FILE_SIZE') {
-      return res.status(400).json({ message: 'PDF file must be 8 MB or smaller.' });
+      return res.status(400).json({ message: 'PDF file must be 4 MB or smaller.' });
     }
     return res.status(400).json({ message: err.message || 'Invalid PDF upload.' });
   });

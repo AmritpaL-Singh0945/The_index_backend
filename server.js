@@ -167,7 +167,27 @@ io.use((socket, next) => {
 
 // In-memory presence & active timer state (messages are persisted in MongoDB)
 const DEFAULT_POMODORO_SECONDS = 25 * 60;
+const MAX_CHANNEL_MESSAGES = 100;
 const roomState = {}; // { [roomName]: { timeLeft, timerRunning, intervalId, members: Map<socketId, { username, topic }> } }
+
+const trimChannelMessages = async (roomName) => {
+  if (!roomName || isDmRoom(roomName) || mongoose.connection.readyState !== 1) return;
+  try {
+    const count = await Message.countDocuments({ roomName });
+    if (count > MAX_CHANNEL_MESSAGES) {
+      const oldest = await Message.find({ roomName })
+        .sort({ createdAt: 1 })
+        .limit(count - MAX_CHANNEL_MESSAGES)
+        .select('_id')
+        .lean();
+      if (oldest.length > 0) {
+        await Message.deleteMany({ _id: { $in: oldest.map((d) => d._id) } });
+      }
+    }
+  } catch (err) {
+    console.error('Failed to trim channel messages:', err.message);
+  }
+};
 
 const ensureRoom = (roomName) => {
   if (!roomState[roomName]) {
@@ -478,6 +498,11 @@ io.on('connection', (socket) => {
         });
         outgoing.id = saved._id;
         outgoing.createdAt = saved.createdAt ? saved.createdAt.toISOString() : createdAt;
+
+        // Rolling 100-message cap for public channels (runs async for zero chat delay)
+        if (!dm) {
+          trimChannelMessages(cleanRoom);
+        }
       } catch (err) {
         console.error('Failed to persist message:', err.message);
       }
