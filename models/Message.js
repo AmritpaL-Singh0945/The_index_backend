@@ -25,6 +25,11 @@ const messageSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  replyTo: {
+    id: { type: String, default: '' },
+    sender: { type: String, default: '' },
+    text: { type: String, default: '', maxlength: 160 }
+  },
   status: {
     type: String,
     enum: ['active', 'hidden', 'removed'],

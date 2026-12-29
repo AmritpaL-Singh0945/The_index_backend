@@ -298,7 +298,9 @@ io.on('connection', (socket) => {
           roomName: doc.roomName,
           sender: doc.sender,
           text: doc.text,
-          time: doc.time || new Date(doc.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : null,
+          time: doc.time || '',
+          replyTo: doc.replyTo?.id ? doc.replyTo : null
         }));
         socket.emit('chat_history', { roomName: cleanRoom, messages: history });
       } catch (err) {
@@ -405,13 +407,27 @@ io.on('connection', (socket) => {
       }
     }
 
-    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const now = new Date();
+    const createdAt = now.toISOString();
+    const time = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    const rawReply = messageData.replyTo;
+    const replyTo = rawReply && rawReply.id && rawReply.sender && rawReply.text
+      ? {
+          id: String(rawReply.id).slice(0, 80),
+          sender: String(rawReply.sender).slice(0, 40),
+          text: String(rawReply.text).trim().slice(0, 140)
+        }
+      : null;
+
     const outgoing = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       roomName: cleanRoom,
       sender: username,
       text,
-      time
+      createdAt,
+      time,
+      replyTo
     };
 
     if (mongoose.connection.readyState === 1) {
@@ -421,16 +437,32 @@ io.on('connection', (socket) => {
           roomType: dm ? 'dm' : 'channel',
           sender: username,
           text,
-          time
+          time,
+          replyTo: replyTo || undefined
         });
         outgoing.id = saved._id;
+        outgoing.createdAt = saved.createdAt ? saved.createdAt.toISOString() : createdAt;
       } catch (err) {
         console.error('Failed to persist message:', err.message);
       }
     }
 
-    // Broadcast immediately for zero-lag chat UX (AI runs only on usernames to save quota)
+    // Clear sender typing indicator & broadcast message immediately
+    socket.to(cleanRoom).emit('user_stop_typing', { roomName: cleanRoom, username });
     io.to(cleanRoom).emit('receive_message', outgoing);
+  });
+
+  // TYPING INDICATORS (WhatsApp-style live presence)
+  socket.on('typing_start', ({ roomName } = {}) => {
+    const cleanRoom = typeof roomName === 'string' ? roomName.trim() : '';
+    if (!cleanRoom || !socket.joinedRooms.has(cleanRoom)) return;
+    socket.to(cleanRoom).emit('user_typing', { roomName: cleanRoom, username });
+  });
+
+  socket.on('typing_stop', ({ roomName } = {}) => {
+    const cleanRoom = typeof roomName === 'string' ? roomName.trim() : '';
+    if (!cleanRoom || !socket.joinedRooms.has(cleanRoom)) return;
+    socket.to(cleanRoom).emit('user_stop_typing', { roomName: cleanRoom, username });
   });
 
   // UNSEND MESSAGE (sender can unsend their own messages in both public channels and DMs)
@@ -459,17 +491,24 @@ io.on('connection', (socket) => {
 
   socket.on('leave_room', (roomName) => {
     if (roomName) {
+      socket.to(roomName).emit('user_stop_typing', { roomName, username });
       leaveRoomBySocket(socket, roomName);
       socket.joinedRooms.delete(roomName);
       return;
     }
-    socket.joinedRooms.forEach((joined) => leaveRoomBySocket(socket, joined));
+    socket.joinedRooms.forEach((joined) => {
+      socket.to(joined).emit('user_stop_typing', { roomName: joined, username });
+      leaveRoomBySocket(socket, joined);
+    });
     socket.joinedRooms.clear();
   });
 
   socket.on('disconnect', () => {
     console.log(`❌ Student disconnected: @${username} (${socket.id})`);
-    socket.joinedRooms.forEach((joined) => leaveRoomBySocket(socket, joined));
+    socket.joinedRooms.forEach((joined) => {
+      socket.to(joined).emit('user_stop_typing', { roomName: joined, username });
+      leaveRoomBySocket(socket, joined);
+    });
     socket.joinedRooms.clear();
   });
 });
