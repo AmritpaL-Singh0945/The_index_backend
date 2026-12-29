@@ -17,6 +17,7 @@ const {
   isUserMuted
 } = require('./utils/moderation');
 const { isAiModerationEnabled } = require('./utils/aiModeration');
+const { logCompletedSprint } = require('./utils/focusLogger');
 
 const app = express();
 const server = http.createServer(app);
@@ -221,6 +222,7 @@ const ensureRoom = (roomName) => {
     roomState[roomName] = {
       timeLeft: DEFAULT_POMODORO_SECONDS,
       timerRunning: false,
+      endTime: null,
       intervalId: null,
       members: new Map()
     };
@@ -361,7 +363,7 @@ io.on('connection', (socket) => {
     const cleanTopic = typeof topic === 'string' ? topic.trim().slice(0, 60) : '';
     socket.join(cleanRoom);
     socket.joinedRooms.add(cleanRoom);
-    room.members.set(socket.id, { username, topic: cleanTopic });
+    room.members.set(socket.id, { userId: socket.user.id, username, topic: cleanTopic });
 
     emitTimerState(cleanRoom);
     emitRoomPresence(cleanRoom);
@@ -395,23 +397,61 @@ io.on('connection', (socket) => {
     }
   });
 
-  // START TIMER
+  // START TIMER (uses wall-clock endTime so Render stalls never cause drift, logs directly server-side)
   socket.on('start_timer', (roomName) => {
     const room = roomState[roomName];
     if (!room || room.timerRunning || !socket.joinedRooms.has(roomName)) return;
 
     room.timerRunning = true;
+    room.endTime = Date.now() + room.timeLeft * 1000;
     emitTimerState(roomName);
 
     room.intervalId = setInterval(() => {
-      room.timeLeft -= 1;
+      const remaining = Math.max(0, Math.round((room.endTime - Date.now()) / 1000));
+      room.timeLeft = remaining;
 
-      if (room.timeLeft <= 0) {
+      if (remaining <= 0) {
         clearInterval(room.intervalId);
         room.intervalId = null;
+        room.endTime = null;
         room.timerRunning = false;
         room.timeLeft = DEFAULT_POMODORO_SECONDS;
-        io.to(roomName).emit('timer_complete', { roomName, durationMinutes: 25 });
+
+        // Snapshot unique members currently in the room and log sprints directly on the server
+        const uniqueUsers = new Map();
+        room.members.forEach((member, socketId) => {
+          if (!member?.userId) return;
+          if (!uniqueUsers.has(member.username)) {
+            uniqueUsers.set(member.username, { ...member, socketIds: [socketId] });
+          } else {
+            uniqueUsers.get(member.username).socketIds.push(socketId);
+          }
+        });
+
+        io.to(roomName).emit('timer_complete', {
+          roomName,
+          durationMinutes: 25,
+          serverLogged: true
+        });
+
+        if (mongoose.connection.readyState === 1) {
+          uniqueUsers.forEach((entry) => {
+            logCompletedSprint({
+              userId: entry.userId,
+              topic: entry.topic || 'Deep Focus',
+              durationMinutes: 25,
+              shareToFeed: true,
+              io
+            })
+              .then((result) => {
+                if (!result?.stats) return;
+                entry.socketIds.forEach((sid) => {
+                  io.to(sid).emit('sprint_logged', { stats: result.stats });
+                });
+              })
+              .catch((err) => console.error(`Failed to auto-log sprint for @${entry.username}:`, err.message));
+          });
+        }
       }
 
       emitTimerState(roomName);
@@ -427,6 +467,10 @@ io.on('connection', (socket) => {
       clearInterval(room.intervalId);
       room.intervalId = null;
     }
+    if (room.endTime) {
+      room.timeLeft = Math.max(0, Math.round((room.endTime - Date.now()) / 1000));
+      room.endTime = null;
+    }
     room.timerRunning = false;
     emitTimerState(roomName);
   });
@@ -440,6 +484,7 @@ io.on('connection', (socket) => {
       clearInterval(room.intervalId);
       room.intervalId = null;
     }
+    room.endTime = null;
     room.timerRunning = false;
     room.timeLeft = DEFAULT_POMODORO_SECONDS;
     emitTimerState(roomName);
