@@ -126,14 +126,41 @@ app.get('/api/status', (req, res) => {
   });
 });
 
-// Fail fast with a clean 503 instead of hanging 10s on Mongoose buffering
-const requireDb = (req, res, next) => {
-  if (mongoose.connection.readyState !== 1) {
-    return res.status(503).json({
-      message: 'Database is currently unavailable. Please check MongoDB Atlas connectivity and try again.'
-    });
+// Wait briefly for MongoDB during Render cold starts / Atlas reconnects instead of failing immediately
+const waitForDb = (timeoutMs = 8000) => {
+  if (mongoose.connection.readyState === 1) return Promise.resolve(true);
+
+  if (mongoose.connection.readyState === 0 && process.env.MONGO_URI) {
+    connectDB();
   }
-  return next();
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(mongoose.connection.readyState === 1);
+    }, timeoutMs);
+
+    const onConnected = () => {
+      cleanup();
+      resolve(true);
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      mongoose.connection.off('connected', onConnected);
+    };
+
+    mongoose.connection.once('connected', onConnected);
+  });
+};
+
+const requireDb = async (req, res, next) => {
+  if (mongoose.connection.readyState === 1) return next();
+  const ready = await waitForDb(8000);
+  if (ready) return next();
+  return res.status(503).json({
+    message: 'Server is waking up right now. Please wait a few seconds and try again.'
+  });
 };
 
 const userRoutes = require('./routes/userRoutes');
@@ -597,7 +624,7 @@ async function connectDB() {
 
   try {
     await mongoose.connect(process.env.MONGO_URI, {
-      serverSelectionTimeoutMS: 5000
+      serverSelectionTimeoutMS: 8000
     });
   } catch (err) {
     lastDbError = err.message;
@@ -613,7 +640,7 @@ async function connectDB() {
 }
 
 const PORT = process.env.PORT || 5000;
+connectDB();
 server.listen(PORT, () => {
   console.log(`🚀 Server is running on port ${PORT}`);
-  connectDB();
 });
