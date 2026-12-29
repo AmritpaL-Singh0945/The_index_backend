@@ -1,9 +1,11 @@
 const express = require('express');
 const router = express.Router();
-const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { OAuth2Client } = require('google-auth-library');
 const User = require('../models/User');
+const { checkPublicText, getEffectiveRole, isOwnerEmail } = require('../utils/moderation');
+const { checkUsernameWithAI } = require('../utils/aiModeration');
+const { extractLeetCodeUsername, fetchLeetCodeStats } = require('../utils/leetcode');
 
 const KNOWN_CAMPUSES = {
   'chitkara.edu.in': 'Chitkara University',
@@ -54,6 +56,7 @@ const formatUser = (user) => ({
   email: user.email,
   displayName: user.displayName || user.username,
   avatarUrl: user.avatarUrl || '',
+  role: getEffectiveRole(user),
   campusDomain: user.campusDomain || '',
   campusName: user.campusName || '',
   emailVerified: Boolean(user.emailVerified),
@@ -87,112 +90,18 @@ const generateUniqueUsername = async (email, name) => {
   return candidate;
 };
 
-// POST /api/users/register
-router.post('/register', async (req, res) => {
-  try {
-    const username = (req.body.username || '').trim();
-    const email = (req.body.email || '').trim().toLowerCase();
-    const password = req.body.password || '';
-    const studyGoals = Array.isArray(req.body.studyGoals) ? req.body.studyGoals : [];
-
-    if (!username || username.length < 3) {
-      return res.status(400).json({ message: 'Username must be at least 3 characters long.' });
-    }
-
-    const emailRegex = /^\S+@\S+\.\S+$/;
-    if (!email || !emailRegex.test(email)) {
-      return res.status(400).json({ message: 'Please provide a valid email address.' });
-    }
-
-    const strongPasswordRegex = /^(?=.*\d).{8,}$/;
-    if (!strongPasswordRegex.test(password)) {
-      return res.status(400).json({
-        message: 'Password must be at least 8 characters long and contain at least one number.'
-      });
-    }
-
-    const existingUser = await User.findOne({ username });
-    if (existingUser) {
-      return res.status(400).json({ message: 'Username already taken' });
-    }
-
-    const existingEmail = await User.findOne({ email });
-    if (existingEmail) {
-      return res.status(400).json({
-        message: existingEmail.authProvider === 'google'
-          ? 'This email is linked with Google. Please continue with Google.'
-          : 'Email is already registered'
-      });
-    }
-
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
-    const { campusDomain, campusName } = inferCampusFromEmail(email);
-
-    const newUser = new User({
-      username,
-      email,
-      password: hashedPassword,
-      authProvider: 'local',
-      campusDomain,
-      campusName,
-      studyGoals
-    });
-    const savedUser = await newUser.save();
-
-    const token = signToken(savedUser);
-    return res.status(201).json({
-      token,
-      user: formatUser(savedUser)
-    });
-  } catch (error) {
-    if (error.code === 11000) {
-      return res.status(400).json({ message: 'Username or email is already registered.' });
-    }
-    return res.status(500).json({ message: 'Server error', error: error.message });
-  }
+// POST /api/users/register - Disabled (Google Auth only)
+router.post('/register', (req, res) => {
+  return res.status(403).json({
+    message: 'Email/password registration is disabled. Please continue with Google Sign-In.'
+  });
 });
 
-// POST /api/users/login (supports username OR email)
-router.post('/login', async (req, res) => {
-  try {
-    const identifier = (req.body.username || req.body.identifier || req.body.email || '').trim();
-    const password = req.body.password || '';
-
-    if (!identifier || !password) {
-      return res.status(400).json({ message: 'Please enter your username/email and password.' });
-    }
-
-    const user = await User.findOne({
-      $or: [
-        { username: identifier },
-        { email: identifier.toLowerCase() }
-      ]
-    });
-
-    if (!user) {
-      return res.status(400).json({ message: 'Invalid username/email or password' });
-    }
-
-    if (!user.password) {
-      return res.status(400).json({
-        message: 'This account uses Google Sign-In. Please click "Continue with Google".'
-      });
-    }
-
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: 'Invalid username/email or password' });
-    }
-
-    const token = signToken(user);
-    return res.status(200).json({
-      token,
-      user: formatUser(user)
-    });
-  } catch (error) {
-    return res.status(500).json({ message: 'Server error', error: error.message });
-  }
+// POST /api/users/login - Disabled (Google Auth only)
+router.post('/login', (req, res) => {
+  return res.status(403).json({
+    message: 'Password login is disabled. Please continue with Google Sign-In.'
+  });
 });
 
 // POST /api/users/google
@@ -232,8 +141,15 @@ router.post('/google', async (req, res) => {
     let isNewUser = false;
 
     if (user) {
+      if (user.isBanned) {
+        return res.status(403).json({ message: 'This account has been suspended.' });
+      }
       // Link Google identity to an existing account seamlessly
       let changed = false;
+      if (isOwnerEmail(user.email) && user.role !== 'owner') {
+        user.role = 'owner';
+        changed = true;
+      }
       if (!user.googleId) {
         user.googleId = googleId;
         changed = true;
@@ -268,6 +184,7 @@ router.post('/google', async (req, res) => {
         avatarUrl: payload.picture || '',
         googleId,
         authProvider: 'google',
+        role: isOwnerEmail(email) ? 'owner' : 'user',
         emailVerified: true,
         campusDomain,
         campusName,
@@ -308,7 +225,14 @@ router.get('/profile', verifyToken, async (req, res) => {
   try {
     const user = await User.findById(req.user.id).select('-password');
     if (!user) return res.status(404).json({ message: 'User not found' });
-    return res.status(200).json(user);
+    if (user.isBanned) return res.status(403).json({ message: 'This account has been suspended.' });
+    if (isOwnerEmail(user.email) && user.role !== 'owner') {
+      user.role = 'owner';
+      await user.save();
+    }
+    const obj = user.toObject();
+    obj.role = getEffectiveRole(user);
+    return res.status(200).json(obj);
   } catch (error) {
     return res.status(500).json({ message: 'Server error', error: error.message });
   }
@@ -317,33 +241,142 @@ router.get('/profile', verifyToken, async (req, res) => {
 // PUT /api/users/profile - Update user profile
 router.put('/profile', verifyToken, async (req, res) => {
   try {
-    const { displayName, degree, graduationYear, techStack, bio, githubLink, studyGoals } = req.body;
+    const cleanString = (val, maxLen = 200) =>
+      typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+    const cleanList = (val) =>
+      Array.isArray(val)
+        ? [...new Set(val.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean))].slice(0, 20)
+        : [];
+
+    const rawYear = req.body.graduationYear;
+    let graduationYear = null;
+    if (rawYear !== '' && rawYear !== null && rawYear !== undefined) {
+      const parsed = Number(rawYear);
+      if (!Number.isInteger(parsed) || parsed < 1990 || parsed > 2040) {
+        return res.status(400).json({ message: 'Please enter a valid graduation year.' });
+      }
+      graduationYear = parsed;
+    }
+
+    const githubLink = cleanString(req.body.githubLink, 300);
+    if (githubLink && !/^https?:\/\//i.test(githubLink)) {
+      return res.status(400).json({ message: 'GitHub link must start with http:// or https://.' });
+    }
+
+    const leetcodeUsername = req.body.leetcodeUsername !== undefined
+      ? extractLeetCodeUsername(req.body.leetcodeUsername)
+      : undefined;
+
+    const displayName = cleanString(req.body.displayName, 60);
+    const bio = cleanString(req.body.bio, 240);
+
+    if (displayName) {
+      const nameCheck = await checkUsernameWithAI(displayName, { allowDisplayName: true });
+      if (!nameCheck.allowed) {
+        return res.status(400).json({ message: nameCheck.reason });
+      }
+    }
+    if (bio) {
+      const bioCheck = checkPublicText(bio);
+      if (!bioCheck.allowed) {
+        return res.status(400).json({ message: bioCheck.reason });
+      }
+    }
+
+    const update = {
+      displayName,
+      degree: cleanString(req.body.degree, 80),
+      graduationYear,
+      techStack: cleanList(req.body.techStack),
+      bio,
+      githubLink,
+      studyGoals: cleanList(req.body.studyGoals)
+    };
+    if (leetcodeUsername !== undefined) {
+      update.leetcodeUsername = leetcodeUsername;
+    }
 
     const updatedUser = await User.findByIdAndUpdate(
       req.user.id,
-      { displayName, degree, graduationYear, techStack, bio, githubLink, studyGoals },
+      update,
       { returnDocument: 'after', runValidators: true }
     ).select('-password');
 
+    if (!updatedUser) return res.status(404).json({ message: 'User not found' });
     return res.status(200).json(updatedUser);
   } catch (error) {
     return res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
 
-// GET /api/users/public/:username - Fetch a user's public profile stats
-router.get('/public/:username', verifyToken, async (req, res) => {
+// POST /api/users/leetcode/sync - Fetch and cache public LeetCode stats (10-min cooldown)
+router.post('/leetcode/sync', verifyToken, async (req, res) => {
   try {
-    const user = await User.findOne({ username: req.params.username })
-      .select('username displayName avatarUrl campusName degree graduationYear techStack studyGoals bio githubLink karma friends -_id')
-      .lean();
-
+    const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
-    const friendsCount = user.friends ? user.friends.length : 0;
-    delete user.friends;
+    const requested = req.body?.leetcodeUsername !== undefined
+      ? extractLeetCodeUsername(req.body.leetcodeUsername)
+      : extractLeetCodeUsername(user.leetcodeUsername);
 
-    return res.status(200).json({ ...user, friendsCount });
+    if (!requested) {
+      return res.status(400).json({ message: 'Enter your LeetCode username first.' });
+    }
+
+    const sameHandle = user.leetcodeUsername?.toLowerCase() === requested.toLowerCase();
+    const lastSyncMs = user.leetcodeStats?.updatedAt ? new Date(user.leetcodeStats.updatedAt).getTime() : 0;
+    const cooldownMs = 10 * 60 * 1000;
+
+    if (sameHandle && lastSyncMs && Date.now() - lastSyncMs < cooldownMs) {
+      const waitMin = Math.ceil((cooldownMs - (Date.now() - lastSyncMs)) / 60000);
+      return res.status(200).json({
+        message: `Showing cached stats (refresh available in ${waitMin}m).`,
+        leetcodeUsername: user.leetcodeUsername,
+        leetcodeStats: user.leetcodeStats,
+        cached: true
+      });
+    }
+
+    const { username: verifiedUsername, stats } = await fetchLeetCodeStats(requested);
+    user.leetcodeUsername = verifiedUsername;
+    user.leetcodeStats = stats;
+    await user.save();
+
+    return res.status(200).json({
+      message: `Synced ${stats.totalSolved} solved problems from LeetCode.`,
+      leetcodeUsername: verifiedUsername,
+      leetcodeStats: stats,
+      cached: false
+    });
+  } catch (error) {
+    return res.status(400).json({ message: error.message || 'Could not sync LeetCode stats.' });
+  }
+});
+
+// GET /api/users/public/:username - Fetch a user's public profile stats + relationship
+router.get('/public/:username', verifyToken, async (req, res) => {
+  try {
+    const [targetUser, currentUser] = await Promise.all([
+      User.findOne({ username: req.params.username })
+        .select('username displayName avatarUrl campusName emailVerified degree graduationYear techStack studyGoals bio githubLink leetcodeUsername leetcodeStats karma streakCount friends -_id')
+        .lean(),
+      User.findById(req.user.id).select('username friends sentRequests receivedRequests').lean()
+    ]);
+
+    if (!targetUser) return res.status(404).json({ message: 'User not found' });
+
+    const friendsCount = targetUser.friends ? targetUser.friends.length : 0;
+    delete targetUser.friends;
+
+    let relationship = 'none';
+    if (currentUser) {
+      if (currentUser.username === targetUser.username) relationship = 'self';
+      else if (currentUser.friends?.includes(targetUser.username)) relationship = 'friend';
+      else if (currentUser.sentRequests?.includes(targetUser.username)) relationship = 'sent';
+      else if (currentUser.receivedRequests?.includes(targetUser.username)) relationship = 'received';
+    }
+
+    return res.status(200).json({ ...targetUser, friendsCount, relationship });
   } catch (error) {
     return res.status(500).json({ message: 'Server error', error: error.message });
   }
@@ -467,11 +500,21 @@ router.post('/friend-request', verifyToken, async (req, res) => {
 router.post('/accept-friend', verifyToken, async (req, res) => {
   try {
     const { targetUsername } = req.body;
+    if (!targetUsername) {
+      return res.status(400).json({ message: 'Target username is required.' });
+    }
 
-    const currentUser = await User.findById(req.user.id);
-    const targetUser = await User.findOne({ username: targetUsername });
+    const [currentUser, targetUser] = await Promise.all([
+      User.findById(req.user.id),
+      User.findOne({ username: targetUsername })
+    ]);
 
+    if (!currentUser) return res.status(404).json({ message: 'Current user not found' });
     if (!targetUser) return res.status(404).json({ message: 'User not found' });
+
+    if (!currentUser.receivedRequests.includes(targetUsername)) {
+      return res.status(400).json({ message: 'No pending request from this user.' });
+    }
 
     currentUser.receivedRequests = currentUser.receivedRequests.filter((u) => u !== targetUsername);
 
@@ -480,8 +523,7 @@ router.post('/accept-friend', verifyToken, async (req, res) => {
 
     targetUser.sentRequests = targetUser.sentRequests.filter((u) => u !== currentUser.username);
 
-    await currentUser.save();
-    await targetUser.save();
+    await Promise.all([currentUser.save(), targetUser.save()]);
 
     return res.status(200).json({
       message: 'Friend accepted!',
@@ -497,10 +539,25 @@ router.post('/accept-friend', verifyToken, async (req, res) => {
 router.post('/reject-friend', verifyToken, async (req, res) => {
   try {
     const { targetUsername } = req.body;
-    const currentUser = await User.findById(req.user.id);
+    if (!targetUsername) {
+      return res.status(400).json({ message: 'Target username is required.' });
+    }
+
+    const [currentUser, targetUser] = await Promise.all([
+      User.findById(req.user.id),
+      User.findOne({ username: targetUsername })
+    ]);
+
+    if (!currentUser) return res.status(404).json({ message: 'Current user not found' });
 
     currentUser.receivedRequests = currentUser.receivedRequests.filter((u) => u !== targetUsername);
     await currentUser.save();
+
+    // Clean up sender's sentRequests list so they aren't stuck showing "Request Sent"
+    if (targetUser) {
+      targetUser.sentRequests = targetUser.sentRequests.filter((u) => u !== currentUser.username);
+      await targetUser.save();
+    }
 
     return res.status(200).json({
       message: 'Request declined.',

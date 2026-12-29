@@ -41,6 +41,21 @@ const userSchema = new mongoose.Schema({
     default: false
   },
 
+  // --- Role & Moderation Fields ---
+  role: {
+    type: String,
+    enum: ['user', 'coadmin', 'owner'],
+    default: 'user'
+  },
+  mutedUntil: {
+    type: Date,
+    default: null
+  },
+  isBanned: {
+    type: Boolean,
+    default: false
+  },
+
   // --- Multi-College Identity ---
   campusDomain: {
     type: String,
@@ -63,15 +78,15 @@ const userSchema = new mongoose.Schema({
   },
   degree: {
     type: String,
-    default: '' // e.g., B.Sc. Computer Science
+    default: ''
   },
   graduationYear: {
     type: Number,
-    default: null // e.g., 2028
+    default: null
   },
   techStack: {
     type: [String],
-    default: [] // e.g., Java, Python, C++, React, Django
+    default: []
   },
   bio: {
     type: String,
@@ -81,11 +96,58 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  leetcodeUsername: {
+    type: String,
+    default: '',
+    trim: true,
+    maxlength: 60
+  },
+  leetcodeStats: {
+    totalSolved: { type: Number, default: 0 },
+    easySolved: { type: Number, default: 0 },
+    mediumSolved: { type: Number, default: 0 },
+    hardSolved: { type: Number, default: 0 },
+    ranking: { type: Number, default: 0 },
+    contestRating: { type: Number, default: 0 },
+    recentSolved: {
+      type: [{
+        title: { type: String, default: '' },
+        titleSlug: { type: String, default: '' },
+        timestamp: { type: String, default: '' }
+      }],
+      default: []
+    },
+    updatedAt: { type: Date, default: null }
+  },
 
   // --- Social & Gamification Fields ---
   karma: {
     type: Number,
     default: 10
+  },
+  streakCount: {
+    type: Number,
+    default: 0
+  },
+  longestStreak: {
+    type: Number,
+    default: 0
+  },
+  lastFocusDate: {
+    type: String,
+    default: ''
+  },
+  totalFocusMinutes: {
+    type: Number,
+    default: 0
+  },
+  weeklyFocusMinutes: {
+    type: Number,
+    default: 0
+  },
+  weeklyResetKey: {
+    type: String,
+    default: ''
   },
   friends: [{ type: String }],
   sentRequests: [{ type: String }],

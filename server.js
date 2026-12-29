@@ -1,13 +1,27 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
+const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
 const http = require('http');
 const { Server } = require('socket.io');
 
+const Message = require('./models/Message');
+const User = require('./models/User');
+const Channel = require('./models/Channel');
+const {
+  canUserAccessDepartment,
+  checkPublicRateLimit,
+  checkPublicText,
+  isUserMuted
+} = require('./utils/moderation');
+const { isAiModerationEnabled } = require('./utils/aiModeration');
+
 const app = express();
 const server = http.createServer(app);
+
+const getJwtSecret = () => process.env.JWT_SECRET || 'fallback_super_secret_key';
 
 const defaultAllowedOrigins = [
   'http://localhost:5173',
@@ -22,7 +36,6 @@ const extraOrigins = (process.env.CLIENT_URL || '')
 const allowedOrigins = [...new Set([...defaultAllowedOrigins, ...extraOrigins])];
 
 const corsOriginCheck = (origin, callback) => {
-  // Allow non-browser tools (curl, server-to-server health checks) with no Origin header
   if (!origin || allowedOrigins.includes(origin)) {
     return callback(null, true);
   }
@@ -37,14 +50,17 @@ const io = new Server(server, {
   }
 });
 
+app.set('io', io);
+
 app.use(cors({
   origin: corsOriginCheck,
   credentials: true
 }));
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 // Track database health honestly so Render/clients see real status
 let lastDbError = null;
+let reconnectTimer = null;
 const dbStateMap = {
   0: 'disconnected',
   1: 'connected',
@@ -54,15 +70,18 @@ const dbStateMap = {
 
 mongoose.connection.on('connected', () => {
   lastDbError = null;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   console.log('🔥 Database connected successfully');
+  ensureDefaultChannels().catch((err) => console.error('Default channel seed error:', err.message));
 });
 
 mongoose.connection.on('error', (err) => {
   lastDbError = err.message;
   console.error('❌ Database connection error:', err.message);
 });
-
-let reconnectTimer = null;
 
 mongoose.connection.on('disconnected', () => {
   console.warn('⚠️ Database disconnected');
@@ -75,7 +94,6 @@ mongoose.connection.on('disconnected', () => {
   }
 });
 
-// Startup config warnings (do not crash existing deployments missing optional keys)
 if (!process.env.MONGO_URI) {
   console.error('❌ MONGO_URI is not set in environment variables.');
 }
@@ -84,6 +102,9 @@ if (!process.env.JWT_SECRET) {
 }
 if (!process.env.GOOGLE_CLIENT_ID) {
   console.warn('⚠️ GOOGLE_CLIENT_ID is not set. Google Sign-In endpoint will return 503 until configured.');
+}
+if (!isAiModerationEnabled()) {
+  console.warn('⚠️ GEMINI_API_KEY is not set. AI moderation is running local safety rules only.');
 }
 
 app.get('/api/status', (req, res) => {
@@ -100,7 +121,8 @@ app.get('/api/status', (req, res) => {
       state: dbStateMap[readyState] || 'unknown',
       error: connected ? null : lastDbError
     },
-    googleAuthConfigured: Boolean(process.env.GOOGLE_CLIENT_ID)
+    googleAuthConfigured: Boolean(process.env.GOOGLE_CLIENT_ID),
+    aiModerationConfigured: isAiModerationEnabled()
   });
 });
 
@@ -115,104 +137,347 @@ const requireDb = (req, res, next) => {
 };
 
 const userRoutes = require('./routes/userRoutes');
+const resourceRoutes = require('./routes/resourceRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+const { router: channelRoutes, ensureDefaultChannels } = require('./routes/channelRoutes');
+const pulseRoutes = require('./routes/pulseRoutes');
 app.use('/api/users', requireDb, userRoutes);
+app.use('/api/resources', requireDb, resourceRoutes);
+app.use('/api/admin', requireDb, adminRoutes);
+app.use('/api/channels', requireDb, channelRoutes);
+app.use('/api/pulse', requireDb, pulseRoutes);
 
-const roomData = {};
+// --- Socket.io JWT Auth Middleware ---
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
+  if (!token) {
+    return next(new Error('Authentication required'));
+  }
+  try {
+    const decoded = jwt.verify(token, getJwtSecret());
+    if (!decoded?.username) {
+      return next(new Error('Invalid token payload'));
+    }
+    socket.user = { id: decoded.id, username: decoded.username };
+    return next();
+  } catch {
+    return next(new Error('Invalid or expired token'));
+  }
+});
+
+// In-memory presence & active timer state (messages are persisted in MongoDB)
+const DEFAULT_POMODORO_SECONDS = 25 * 60;
+const roomState = {}; // { [roomName]: { timeLeft, timerRunning, intervalId, members: Map<socketId, { username, topic }> } }
+
+const ensureRoom = (roomName) => {
+  if (!roomState[roomName]) {
+    roomState[roomName] = {
+      timeLeft: DEFAULT_POMODORO_SECONDS,
+      timerRunning: false,
+      intervalId: null,
+      members: new Map()
+    };
+  }
+  return roomState[roomName];
+};
+
+const isDmRoom = (roomName) => typeof roomName === 'string' && roomName.startsWith('dm:');
+
+const canAccessRoom = (roomName, username) => {
+  if (!roomName || typeof roomName !== 'string') return false;
+  if (!isDmRoom(roomName)) return true;
+  const parts = roomName.split(':');
+  if (parts.length !== 3) return false;
+  return parts[1] === username || parts[2] === username;
+};
+
+const emitRoomPresence = (roomName) => {
+  const room = roomState[roomName];
+  if (!room) return;
+
+  // Deduplicate by username while preserving each user's latest topic
+  const byUser = new Map();
+  room.members.forEach((member) => {
+    byUser.set(member.username, member);
+  });
+
+  const uniqueMembers = Array.from(byUser.values());
+  io.to(roomName).emit('users_update', uniqueMembers.map((m) => m.username));
+  io.to(roomName).emit('presence_update', uniqueMembers);
+};
+
+const emitTimerState = (roomName) => {
+  const room = roomState[roomName];
+  if (!room) return;
+  io.to(roomName).emit('timer_update', {
+    timeLeft: room.timeLeft,
+    timerRunning: room.timerRunning
+  });
+};
+
+const leaveRoomBySocket = (socket, roomName) => {
+  if (!roomName) return;
+  socket.leave(roomName);
+
+  const room = roomState[roomName];
+  if (!room) return;
+
+  room.members.delete(socket.id);
+  emitRoomPresence(roomName);
+
+  if (room.members.size === 0) {
+    if (room.intervalId) {
+      clearInterval(room.intervalId);
+      room.intervalId = null;
+    }
+    room.timerRunning = false;
+  }
+};
 
 io.on('connection', (socket) => {
-  console.log(`🔌 Student connected: ${socket.id}`);
+  const username = socket.user.username;
+  socket.joinedRooms = new Set();
+  console.log(`🔌 Student connected: @${username} (${socket.id})`);
 
-  // JOIN ROOM
-  socket.on('join_room', ({ roomName, username }) => {
-    if (!roomName || !username) return;
-    socket.join(roomName);
-    socket.roomName = roomName;
-    socket.username = username;
-
-    if (!roomData[roomName]) {
-      roomData[roomName] = {
-        timeLeft: 25 * 60,
-        timerRunning: false,
-        intervalId: null,
-        users: [],
-        messages: []
-      };
+  // JOIN ROOM (supports public channels with department gating, Pomodoro rooms, and private DMs)
+  socket.on('join_room', async ({ roomName, topic = '', leavePrevious = false } = {}) => {
+    const cleanRoom = typeof roomName === 'string' ? roomName.trim() : '';
+    if (!canAccessRoom(cleanRoom, username)) {
+      socket.emit('room_error', { message: 'You do not have access to this room.' });
+      return;
     }
 
-    if (!roomData[roomName].users.includes(username)) {
-      roomData[roomName].users.push(username);
+    // Enforce department gating for public channels (CSE Help = CSE only, BBA Help = BBA only, etc.)
+    if (!isDmRoom(cleanRoom) && cleanRoom !== 'Global_Focus_Room' && mongoose.connection.readyState === 1) {
+      try {
+        const [channelDoc, userDoc] = await Promise.all([
+          Channel.findOne({ name: cleanRoom, status: 'approved' }).lean(),
+          User.findById(socket.user.id).select('email role degree').lean()
+        ]);
+        if (channelDoc?.department && !canUserAccessDepartment(userDoc, channelDoc.department)) {
+          socket.emit('room_error', {
+            message: `Only ${channelDoc.department} students can access #${channelDoc.name}. Update your Degree in Profile to unlock.`
+          });
+          return;
+        }
+      } catch (err) {
+        console.error('Channel access check error:', err.message);
+      }
     }
 
-    console.log(`🚪 ${username} joined ${roomName}`);
+    if (leavePrevious) {
+      socket.joinedRooms.forEach((prevRoom) => {
+        if (prevRoom !== cleanRoom) {
+          leaveRoomBySocket(socket, prevRoom);
+          socket.joinedRooms.delete(prevRoom);
+        }
+      });
+    }
 
-    io.to(roomName).emit('timer_update', roomData[roomName].timeLeft);
-    io.to(roomName).emit('users_update', roomData[roomName].users);
-    socket.emit('chat_history', roomData[roomName].messages);
+    const room = ensureRoom(cleanRoom);
+    const cleanTopic = typeof topic === 'string' ? topic.trim().slice(0, 60) : '';
+    socket.join(cleanRoom);
+    socket.joinedRooms.add(cleanRoom);
+    room.members.set(socket.id, { username, topic: cleanTopic });
+
+    emitTimerState(cleanRoom);
+    emitRoomPresence(cleanRoom);
+
+    // Load last 50 persisted messages from MongoDB (hide flagged/removed in public channels; keep DMs untouched)
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const query = isDmRoom(cleanRoom)
+          ? { roomName: cleanRoom }
+          : { roomName: cleanRoom, status: 'active' };
+        const docs = await Message.find(query)
+          .sort({ createdAt: -1 })
+          .limit(50)
+          .lean();
+        const history = docs.reverse().map((doc) => ({
+          id: doc._id,
+          roomName: doc.roomName,
+          sender: doc.sender,
+          text: doc.text,
+          time: doc.time || new Date(doc.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        }));
+        socket.emit('chat_history', { roomName: cleanRoom, messages: history });
+      } catch (err) {
+        console.error('Failed to load chat history:', err.message);
+        socket.emit('chat_history', { roomName: cleanRoom, messages: [] });
+      }
+    } else {
+      socket.emit('chat_history', { roomName: cleanRoom, messages: [] });
+    }
   });
 
   // START TIMER
   socket.on('start_timer', (roomName) => {
-    const room = roomData[roomName];
-    if (room && !room.timerRunning) {
-      room.timerRunning = true;
-      room.intervalId = setInterval(() => {
-        room.timeLeft -= 1;
-        io.to(roomName).emit('timer_update', room.timeLeft);
+    const room = roomState[roomName];
+    if (!room || room.timerRunning || !socket.joinedRooms.has(roomName)) return;
 
-        if (room.timeLeft <= 0) {
-          clearInterval(room.intervalId);
-          room.timerRunning = false;
-          room.timeLeft = 25 * 60;
-          io.to(roomName).emit('timer_update', room.timeLeft);
+    room.timerRunning = true;
+    emitTimerState(roomName);
+
+    room.intervalId = setInterval(() => {
+      room.timeLeft -= 1;
+
+      if (room.timeLeft <= 0) {
+        clearInterval(room.intervalId);
+        room.intervalId = null;
+        room.timerRunning = false;
+        room.timeLeft = DEFAULT_POMODORO_SECONDS;
+        io.to(roomName).emit('timer_complete', { roomName, durationMinutes: 25 });
+      }
+
+      emitTimerState(roomName);
+    }, 1000);
+  });
+
+  // PAUSE TIMER
+  socket.on('pause_timer', (roomName) => {
+    const room = roomState[roomName];
+    if (!room || !room.timerRunning || !socket.joinedRooms.has(roomName)) return;
+
+    if (room.intervalId) {
+      clearInterval(room.intervalId);
+      room.intervalId = null;
+    }
+    room.timerRunning = false;
+    emitTimerState(roomName);
+  });
+
+  // RESET TIMER
+  socket.on('reset_timer', (roomName) => {
+    const room = roomState[roomName];
+    if (!room || !socket.joinedRooms.has(roomName)) return;
+
+    if (room.intervalId) {
+      clearInterval(room.intervalId);
+      room.intervalId = null;
+    }
+    room.timerRunning = false;
+    room.timeLeft = DEFAULT_POMODORO_SECONDS;
+    emitTimerState(roomName);
+  });
+
+  // CHAT MESSAGE (public channels are moderated & rate-limited; private DMs are unrestricted)
+  socket.on('send_message', async (messageData = {}) => {
+    const cleanRoom = typeof messageData.roomName === 'string' ? messageData.roomName.trim() : '';
+    const text = typeof messageData.text === 'string' ? messageData.text.trim() : '';
+
+    if (!cleanRoom || !text || text.length > 1000) return;
+    if (!canAccessRoom(cleanRoom, username) || !socket.joinedRooms.has(cleanRoom)) {
+      socket.emit('room_error', { message: 'Join the room before sending messages.' });
+      return;
+    }
+
+    const dm = isDmRoom(cleanRoom);
+    if (!dm) {
+      // Check mute/ban status against DB for public channels
+      if (mongoose.connection.readyState === 1) {
+        try {
+          const senderDoc = await User.findById(socket.user.id).select('isBanned mutedUntil').lean();
+          if (senderDoc?.isBanned) {
+            socket.emit('room_error', { message: 'Your account has been suspended.' });
+            return;
+          }
+          if (isUserMuted(senderDoc)) {
+            socket.emit('room_error', {
+              message: `You are muted in public channels until ${new Date(senderDoc.mutedUntil).toLocaleString()}. DMs remain open.`
+            });
+            return;
+          }
+        } catch (err) {
+          console.error('Moderation lookup error:', err.message);
         }
-      }, 1000);
+      }
+
+      if (!checkPublicRateLimit(username)) {
+        socket.emit('room_error', { message: 'Slow down — too many messages in a row.' });
+        return;
+      }
+
+      // Instant local check (<1ms) so obvious spam/abuse never appears
+      const localCheck = checkPublicText(text);
+      if (!localCheck.allowed) {
+        socket.emit('room_error', { message: localCheck.reason });
+        return;
+      }
+    }
+
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const outgoing = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      roomName: cleanRoom,
+      sender: username,
+      text,
+      time
+    };
+
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const saved = await Message.create({
+          roomName: cleanRoom,
+          roomType: dm ? 'dm' : 'channel',
+          sender: username,
+          text,
+          time
+        });
+        outgoing.id = saved._id;
+      } catch (err) {
+        console.error('Failed to persist message:', err.message);
+      }
+    }
+
+    // Broadcast immediately for zero-lag chat UX (AI runs only on usernames to save quota)
+    io.to(cleanRoom).emit('receive_message', outgoing);
+  });
+
+  // UNSEND MESSAGE (sender can unsend their own messages in both public channels and DMs)
+  socket.on('delete_message', async ({ roomName, messageId } = {}) => {
+    const cleanRoom = typeof roomName === 'string' ? roomName.trim() : '';
+    if (!cleanRoom || !messageId || !socket.joinedRooms.has(cleanRoom)) return;
+
+    if (mongoose.connection.readyState !== 1) return;
+    if (!mongoose.Types.ObjectId.isValid(messageId)) return;
+
+    try {
+      const msg = await Message.findById(messageId);
+      if (!msg) return;
+      if (msg.roomName !== cleanRoom) return;
+      if (msg.sender !== username) {
+        socket.emit('room_error', { message: 'You can only unsend your own messages.' });
+        return;
+      }
+
+      await msg.deleteOne();
+      io.to(cleanRoom).emit('message_deleted', { roomName: cleanRoom, messageId: String(messageId) });
+    } catch (err) {
+      console.error('Failed to unsend message:', err.message);
     }
   });
 
-  // CHAT SYSTEM LOGIC
-  socket.on('send_message', (messageData) => {
-    if (!messageData?.roomName) return;
-    const room = roomData[messageData.roomName];
-    if (room) {
-      room.messages.push(messageData);
-      if (room.messages.length > 50) {
-        room.messages.shift();
-      }
+  socket.on('leave_room', (roomName) => {
+    if (roomName) {
+      leaveRoomBySocket(socket, roomName);
+      socket.joinedRooms.delete(roomName);
+      return;
     }
-    io.to(messageData.roomName).emit('receive_message', messageData);
-  });
-
-  const handleLeave = () => {
-    const roomName = socket.roomName;
-    const username = socket.username;
-
-    if (roomName && roomData[roomName]) {
-      roomData[roomName].users = roomData[roomName].users.filter((u) => u !== username);
-      io.to(roomName).emit('users_update', roomData[roomName].users);
-
-      if (roomData[roomName].users.length === 0) {
-        clearInterval(roomData[roomName].intervalId);
-        roomData[roomName].timerRunning = false;
-      }
-    }
-  };
-
-  socket.on('leave_room', () => {
-    if (socket.roomName) {
-      socket.leave(socket.roomName);
-    }
-    handleLeave();
-    socket.roomName = null;
+    socket.joinedRooms.forEach((joined) => leaveRoomBySocket(socket, joined));
+    socket.joinedRooms.clear();
   });
 
   socket.on('disconnect', () => {
-    console.log(`❌ Student disconnected: ${socket.id}`);
-    handleLeave();
+    console.log(`❌ Student disconnected: @${username} (${socket.id})`);
+    socket.joinedRooms.forEach((joined) => leaveRoomBySocket(socket, joined));
+    socket.joinedRooms.clear();
   });
 });
 
-// Express error handler (including clean CORS errors)
 app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ message: 'Upload payload is too large.' });
+  }
   if (err && err.message && err.message.startsWith('Origin not allowed by CORS')) {
     return res.status(403).json({ message: err.message });
   }
@@ -234,10 +499,6 @@ async function connectDB() {
     await mongoose.connect(process.env.MONGO_URI, {
       serverSelectionTimeoutMS: 5000
     });
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
   } catch (err) {
     lastDbError = err.message;
     console.error('Database connection failed:', err.message);
