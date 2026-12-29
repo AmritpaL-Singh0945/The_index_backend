@@ -182,6 +182,38 @@ const ensureRoom = (roomName) => {
 };
 
 const isDmRoom = (roomName) => typeof roomName === 'string' && roomName.startsWith('dm:');
+const isPublicChatRoom = (roomName) =>
+  typeof roomName === 'string' && !isDmRoom(roomName) && roomName !== 'Global_Focus_Room';
+
+const getChatroomActivity = () => {
+  const uniqueUsers = new Set();
+  const rooms = [];
+
+  Object.entries(roomState).forEach(([name, room]) => {
+    if (!isPublicChatRoom(name)) return;
+    const roomUsers = new Set();
+    room.members.forEach((member) => {
+      if (member?.username) {
+        roomUsers.add(member.username);
+        uniqueUsers.add(member.username);
+      }
+    });
+    if (roomUsers.size > 0) {
+      rooms.push({ name, count: roomUsers.size });
+    }
+  });
+
+  rooms.sort((a, b) => b.count - a.count);
+  return { totalActive: uniqueUsers.size, rooms };
+};
+
+const emitChatActivity = () => {
+  io.emit('chat_activity_update', getChatroomActivity());
+};
+
+app.get('/api/chat-activity', (req, res) => {
+  return res.status(200).json(getChatroomActivity());
+});
 
 const canAccessRoom = (roomName, username) => {
   if (!roomName || typeof roomName !== 'string') return false;
@@ -204,6 +236,10 @@ const emitRoomPresence = (roomName) => {
   const uniqueMembers = Array.from(byUser.values());
   io.to(roomName).emit('users_update', uniqueMembers.map((m) => m.username));
   io.to(roomName).emit('presence_update', uniqueMembers);
+
+  if (isPublicChatRoom(roomName)) {
+    emitChatActivity();
+  }
 };
 
 const emitTimerState = (roomName) => {
